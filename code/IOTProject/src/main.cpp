@@ -4,6 +4,8 @@
 #include "rfid_module.h"
 #include "motor_module.h"
 #include "distance_module.h"
+#include "loadcell_module.h"
+#include "azure_iot_module.h"
 
 // 状态机定义
 enum State { IDLE, DETECTING, OPENING, FEEDING, CLOSING };
@@ -13,6 +15,10 @@ static State state = IDLE;
 static int currentCatIndex = -1;
 static unsigned long stateEnterTime = 0;
 static unsigned long catAbsentStart = 0;   // 猫离开连续计时起点
+static unsigned long feedingStartTime = 0; // 记录喂食开始时间，用于上传数据
+static float initialWeight = 0;  // 开碗时食物重量
+static float finalWeight = 0;    // 关碗时食物重量
+static float intakeGrams = 0;    // 本次食量
 
 void printState(const char* stateName) {
   Serial.print(F("==== STATE: "));
@@ -31,14 +37,21 @@ void setup() {
   rfid_init();
   motor_init();
   distance_init();
+  loadcell_init();
 
-  Serial.println(F("\n--- 🐱 智能猫咪喂食器系统 4.0 已上线 ---"));
+  // 3. 初始化 Azure IoT Hub 连接 (WiFi + NTP + MQTT)
+  azure_init();
+
+  Serial.println(F("\n--- 🐱 智能猫咪喂食器系统 5.0 已上线 ---"));
   printState("IDLE");
 }
 
 void loop() {
   // 核心：让电机运行一步（如果有目标的话）。这个函数不阻塞，执行极快。
   motor_update();
+
+  // 维持 Azure MQTT 连接（自动重连 + Token 刷新）
+  azure_loop();
 
   switch (state) {
     case IDLE: {
@@ -102,10 +115,16 @@ void loop() {
       // 等待电机转到指定碗位
       if (motor_isAtTarget()) {
         motor_disableOutputs(); // 到位后立刻断电防烫
+
+        // 记录开碗时的食物重量
+        initialWeight = loadcell_readGrams(currentCatIndex);
+        Serial.printf("[OPENING] ⚖️ 初始重量: %.1f g\n", initialWeight);
+
         Serial.println(F("[OPENING] 🟢 碗已打开，猫咪开始进食..."));
         state = FEEDING;
         stateEnterTime = millis();
-        catAbsentStart = 0; // 重置离开计时器
+        feedingStartTime = millis();
+        catAbsentStart = 0;
         printState("FEEDING");
       }
       break;
@@ -123,19 +142,29 @@ void loop() {
           catAbsentStart = now;  // 记录开始消失的时间
         } else if (now - catAbsentStart > CAT_LEAVE_TIMEOUT_MS) {
           // 已经连续 3 秒没有猫了 -> 确实离开了
+          // 记录关碗时的食物重量，计算食量
+          finalWeight = loadcell_readGrams(currentCatIndex);
+          intakeGrams = initialWeight - finalWeight;
+          if (intakeGrams < 0) intakeGrams = 0;  // 防止负值
+
           CatProfile* cat = rfid_getCatProfile(currentCatIndex);
+          Serial.printf("[FEEDING] ⚖️ 最终重量: %.1f g, 食量: %.1f g\n", finalWeight, intakeGrams);
           Serial.printf("[FEEDING] 🐾 %s 已离开 (连续 %d 秒)，准备关门...\n", 
                         cat->name.c_str(), CAT_LEAVE_TIMEOUT_MS/1000);
           
           motor_returnHome();
           state = CLOSING;
           printState("CLOSING");
-          break; // 跳出 case
+          break;
         }
       }
 
       // 逻辑 2：最长防霸占时间（超时强制关闭）
       if (now - stateEnterTime > MAX_FEEDING_TIME_MS) {
+        finalWeight = loadcell_readGrams(currentCatIndex);
+        intakeGrams = initialWeight - finalWeight;
+        if (intakeGrams < 0) intakeGrams = 0;
+        Serial.printf("[FEEDING] ⚖️ 超时 - 最终重量: %.1f g, 食量: %.1f g\n", finalWeight, intakeGrams);
         Serial.println(F("[FEEDING] ⏰ 用餐时间达到上限，强制关门！"));
         motor_returnHome();
         state = CLOSING;
@@ -148,6 +177,10 @@ void loop() {
       // 等待电机转回 0 位（包含齿轮间隙补偿）
       if (motor_isAtTarget()) {
         motor_disableOutputs(); // 关门到位，断电
+
+        // 发送喂食记录到 Azure IoT Hub
+        azure_sendFeedingData(currentCatIndex, feedingStartTime, intakeGrams);
+
         Serial.println(F("[CLOSING] --- 门已关紧，系统待机 ---\n"));
         currentCatIndex = -1;
         state = IDLE;

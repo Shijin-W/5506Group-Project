@@ -37,4 +37,14 @@
 // === Cat Profiles ===
 #define MAX_CATS  2
 
+// === Load Cell (HX711) ===
+#define LC1_DOUT_PIN  17    // 左碗 数据
+#define LC1_SCK_PIN   16    // 左碗 时钟
+#define LC2_DOUT_PIN  18    // 右碗 数据
+#define LC2_SCK_PIN   19    // 右碗 时钟
+
+// 校准因子（用 iPhone 16 Pro 227g 校准得出）
+#define LOADCELL_1_CALIBRATION  203.7f  // 左碗
+#define LOADCELL_2_CALIBRATION  201.6f  // 右碗
+
 #endif
