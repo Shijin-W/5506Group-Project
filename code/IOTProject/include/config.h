@@ -25,7 +25,7 @@
 #define HOME_POSITION     0        // 关闭位置
 
 // === Distance Sensor ===
-#define CAT_PRESENT_THRESHOLD_MM  50  // <100mm = 猫在通道内
+#define CAT_PRESENT_THRESHOLD_MM  50  // <50mm = 猫在通道内
 #define CAT_LEAVE_TIMEOUT_MS      3000 // 连续3秒无物体=离开
 
 // === RFID ===
@@ -35,7 +35,10 @@
 #define MAX_FEEDING_TIME_MS  300000  // 5分钟强制关闭
 
 // === Cat Profiles ===
-#define MAX_CATS  2
+#define MAX_CATS  2  // 最多 2 只猫（受限于 2 个 Load Cell）
+
+// === Motor Timeout ===
+#define MOTOR_TIMEOUT_MS  15000  // 电机转动超过 15 秒视为卡死
 
 // === Load Cell (HX711) ===
 #define LC1_DOUT_PIN  17    // 左碗 数据
@@ -43,8 +46,8 @@
 #define LC2_DOUT_PIN  18    // 右碗 数据
 #define LC2_SCK_PIN   19    // 右碗 时钟
 
-// 校准因子（用 iPhone 16 Pro 227g 校准得出）
-#define LOADCELL_1_CALIBRATION  203.7f  // 左碗
-#define LOADCELL_2_CALIBRATION  201.6f  // 右碗
+// 校准因子（用 iPhone 16 Pro 199g 校准得出）
+#define LOADCELL_1_CALIBRATION  232.27f  // 左碗
+#define LOADCELL_2_CALIBRATION  225.1f   // 右碗
 
 #endif

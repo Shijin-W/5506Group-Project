@@ -7,6 +7,7 @@
 void loadcell_init();
 
 // 读取指定碗的重量（克）。bowlIndex: 0=左碗, 1=右碗
+// 返回 -1.0 表示传感器不可用
 float loadcell_readGrams(int bowlIndex);
 
 // 对指定碗去皮归零

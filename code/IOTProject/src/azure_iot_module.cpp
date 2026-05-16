@@ -44,8 +44,9 @@ hSk=
 static WiFiClientSecure wifiClient;
 static PubSubClient mqttClient(wifiClient);
 
-// MQTT Topic
+// MQTT Topics
 static String telemetryTopic;
+static String c2dTopic;
 
 // SAS Token
 static String sasToken;
@@ -53,7 +54,97 @@ static unsigned long tokenExpiryEpoch = 0;
 
 // MQTT 重连节流
 static unsigned long lastMqttAttempt = 0;
-const unsigned long MQTT_RETRY_INTERVAL_MS = 5000; // 连接失败后等5秒再重试
+const unsigned long MQTT_RETRY_INTERVAL_MS = 5000;
+
+// ==================== 数据缓存队列 ====================
+#define MAX_CACHED_RECORDS 10
+
+struct CachedRecord {
+  char json[512];
+  bool used;
+};
+
+static CachedRecord cache[MAX_CACHED_RECORDS];
+static int cacheWriteIdx = 0;
+
+static void cacheRecord(const char* json) {
+  strncpy(cache[cacheWriteIdx].json, json, sizeof(cache[cacheWriteIdx].json) - 1);
+  cache[cacheWriteIdx].json[sizeof(cache[cacheWriteIdx].json) - 1] = '\0';
+  cache[cacheWriteIdx].used = true;
+  cacheWriteIdx = (cacheWriteIdx + 1) % MAX_CACHED_RECORDS;
+  Serial.println(F("[Azure] 📦 Data cached for retry."));
+}
+
+static void retryCachedData() {
+  for (int i = 0; i < MAX_CACHED_RECORDS; i++) {
+    if (cache[i].used) {
+      if (mqttClient.publish(telemetryTopic.c_str(), cache[i].json)) {
+        Serial.printf("[Azure] 📤 Cached data resent: %s\n", cache[i].json);
+        cache[i].used = false;
+      } else {
+        // 发送失败，下次再试
+        break;
+      }
+    }
+  }
+}
+
+// 外部状态查询（main.cpp 中定义）
+extern int currentCatIndex;
+
+// ==================== C2D 消息回调 ====================
+static void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  Serial.printf("[C2D] Received message on topic: %s\n", topic);
+
+  // 解析 JSON 指令
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload, length);
+  if (err) {
+    Serial.printf("[C2D] ❌ JSON parse error: %s\n", err.c_str());
+    return;
+  }
+
+  const char* action = doc["action"];
+  if (!action) {
+    Serial.println(F("[C2D] ⚠️ Missing 'action' field"));
+    return;
+  }
+
+  if (strcmp(action, "add_cat") == 0) {
+    // 字段完整性检查
+    if (!doc.containsKey("uid") || !doc.containsKey("name") ||
+        !doc.containsKey("bowlSteps") || !doc.containsKey("bowlIndex")) {
+      Serial.println(F("[C2D] ❌ add_cat: missing required fields (uid/name/bowlSteps/bowlIndex)"));
+      return;
+    }
+    String uid = doc["uid"].as<String>();
+    String name = doc["name"].as<String>();
+    int bowlSteps = doc["bowlSteps"].as<int>();
+    int bowlIndex = doc["bowlIndex"].as<int>();
+    int idx = rfid_addCat(uid, name, bowlSteps, bowlIndex);
+    Serial.printf("[C2D] %s 添加猫: %s → 索引 %d\n", (idx >= 0) ? "✅" : "❌", name.c_str(), idx);
+
+  } else if (strcmp(action, "remove_cat") == 0) {
+    if (!doc.containsKey("uid")) {
+      Serial.println(F("[C2D] ❌ remove_cat: missing 'uid' field"));
+      return;
+    }
+    // 安全检查：正在喂食的猫不能删除
+    String uid = doc["uid"].as<String>();
+    if (currentCatIndex >= 0) {
+      CatProfile* feedingCat = rfid_getCatProfile(currentCatIndex);
+      if (feedingCat && feedingCat->uid == uid) {
+        Serial.println(F("[C2D] ❌ 该猫正在喂食中，拒绝删除！"));
+        return;
+      }
+    }
+    bool ok = rfid_removeCat(uid);
+    Serial.printf("[C2D] %s 删除猫: %s\n", ok ? "✅" : "❌", uid.c_str());
+
+  } else {
+    Serial.printf("[C2D] ⚠️ Unknown action: %s\n", action);
+  }
+}
 
 // ==================== 内部函数声明 ====================
 static void connectWiFi();
@@ -63,6 +154,7 @@ static String urlEncode(const String& str);
 static void connectMQTT();
 
 // ==================== WiFi 连接 ====================
+// 阻塞版：仅在 setup() 首次连接时使用（可以等 20 秒）
 static void connectWiFi() {
   Serial.printf("[Azure] Connecting to WiFi '%s'", WIFI_SSID);
   WiFi.mode(WIFI_STA);
@@ -80,6 +172,15 @@ static void connectWiFi() {
   } else {
     Serial.println("\n[Azure] ❌ WiFi connection failed! Check SSID/password.");
   }
+}
+
+// 非阻塞版：运行中 WiFi 断了用这个，不卡住 loop()
+static void tryReconnectWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  Serial.println(F("[Azure] WiFi lost, attempting reconnect..."));
+  WiFi.disconnect();
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  // 不等！下一次 azure_loop() 会再检查
 }
 
 // ==================== NTP 时间同步 ====================
@@ -106,7 +207,6 @@ static void syncNTP() {
 }
 
 // ==================== SAS Token 生成 ====================
-// 这是 Azure IoT Hub 的认证方式：用设备密钥对过期时间签名
 static String generateSASToken(unsigned long expiryEpoch) {
   // 1. 构建资源 URI
   String resourceUri = String(IOT_HUB_HOST) + "/devices/" + String(DEVICE_ID);
@@ -179,7 +279,7 @@ static void connectMQTT() {
 
   Serial.printf("[Azure] Current epoch time: %lu\n", (unsigned long)now);
 
-  // 修复：首次调用时 tokenExpiryEpoch=0，必须生成 Token
+  // 首次调用时 tokenExpiryEpoch=0，必须生成 Token
   // 或者当 Token 即将过期时（提前 2 分钟）也刷新
   if (tokenExpiryEpoch == 0 || (unsigned long)now >= tokenExpiryEpoch - 120) {
     if ((unsigned long)now < 1700000000) {
@@ -198,12 +298,24 @@ static void connectMQTT() {
   String username = String(IOT_HUB_HOST) + "/" + String(DEVICE_ID) + "/?api-version=2021-04-12";
 
   mqttClient.setServer(IOT_HUB_HOST, 8883);
-  mqttClient.setBufferSize(1024);  // JSON 可能比默认 256 大
+  mqttClient.setBufferSize(1024);
+  mqttClient.setCallback(mqttCallback);  // 设置 C2D 回调
 
   Serial.println(F("[Azure] Connecting to IoT Hub MQTT..."));
 
   if (mqttClient.connect(DEVICE_ID, username.c_str(), sasToken.c_str())) {
     Serial.println(F("[Azure] ✅ MQTT connected to Azure IoT Hub!"));
+
+    // 订阅 C2D (Cloud-to-Device) 消息
+    if (mqttClient.subscribe(c2dTopic.c_str())) {
+      Serial.println(F("[Azure] ✅ Subscribed to C2D messages."));
+    } else {
+      Serial.println(F("[Azure] ⚠️ Failed to subscribe to C2D topic."));
+    }
+
+    // 连接成功后尝试补发缓存数据
+    retryCachedData();
+
   } else {
     Serial.printf("[Azure] ❌ MQTT connection failed, rc=%d\n", mqttClient.state());
   }
@@ -212,6 +324,11 @@ static void connectMQTT() {
 // ==================== 公开接口 ====================
 
 void azure_init() {
+  // 初始化缓存队列
+  for (int i = 0; i < MAX_CACHED_RECORDS; i++) {
+    cache[i].used = false;
+  }
+
   // 1. 连 WiFi
   connectWiFi();
   if (WiFi.status() != WL_CONNECTED) return;
@@ -222,23 +339,24 @@ void azure_init() {
   // 3. 设置 TLS 证书
   wifiClient.setCACert(ROOT_CA);
 
-  // 4. 构建发布 Topic
+  // 4. 构建 MQTT Topics
   telemetryTopic = "devices/" + String(DEVICE_ID) + "/messages/events/";
+  c2dTopic = "devices/" + String(DEVICE_ID) + "/messages/devicebound/#";
 
   // 5. 连接 MQTT
   connectMQTT();
 }
 
 void azure_loop() {
-  // WiFi 断了就重连
+  // WiFi 断了就非阻塞重连（不卡住 loop）
   if (WiFi.status() != WL_CONNECTED) {
     if (millis() - lastMqttAttempt < MQTT_RETRY_INTERVAL_MS) return;
     lastMqttAttempt = millis();
-    connectWiFi();
-    if (WiFi.status() != WL_CONNECTED) return;
+    tryReconnectWiFi();  // 非阻塞：只发起连接，不等结果
+    return;
   }
 
-  // MQTT 断了就重连（加节流，防止疯狂重试刷屏）
+  // MQTT 断了就重连（带节流）
   if (!mqttClient.connected()) {
     if (millis() - lastMqttAttempt < MQTT_RETRY_INTERVAL_MS) return;
     lastMqttAttempt = millis();
@@ -246,21 +364,11 @@ void azure_loop() {
     return;
   }
 
-  // PubSubClient 内部维护（处理心跳等）
+  // PubSubClient 内部维护（处理心跳 + 接收 C2D 消息）
   mqttClient.loop();
 }
 
 void azure_sendFeedingData(int catIndex, unsigned long feedingStartMs, float intakeGrams) {
-  // 确保连接可用
-  if (!mqttClient.connected()) {
-    Serial.println(F("[Azure] Not connected, trying to reconnect..."));
-    connectMQTT();
-    if (!mqttClient.connected()) {
-      Serial.println(F("[Azure] ❌ Cannot send: MQTT not connected."));
-      return;
-    }
-  }
-
   // 获取猫咪信息
   CatProfile* cat = rfid_getCatProfile(catIndex);
   if (!cat) return;
@@ -274,22 +382,72 @@ void azure_sendFeedingData(int catIndex, unsigned long feedingStartMs, float int
 
   // 构建 JSON
   JsonDocument doc;
-  doc["deviceId"]     = DEVICE_ID;
-  doc["catName"]      = cat->name;
-  doc["catUID"]       = cat->uid;
-  doc["event"]        = "feeding_complete";
+  doc["deviceId"]         = DEVICE_ID;
+  doc["catName"]          = cat->name;
+  doc["catUID"]           = cat->uid;
+  doc["event"]            = "feeding_complete";
   doc["feedingEndTime"]   = (unsigned long)now;
   doc["feedingStartTime"] = (unsigned long)now - feedingDurationSec;
   doc["durationSec"]      = feedingDurationSec;
-  doc["intakeGrams"]      = serialized(String(intakeGrams, 1));  // 保留1位小数
+
+  // intakeGrams: -1 表示称重不可用，传 null 给后端
+  if (intakeGrams >= 0) {
+    doc["intakeGrams"] = serialized(String(intakeGrams, 1));
+  } else {
+    doc["intakeGrams"] = nullptr;  // JSON null
+  }
 
   char jsonBuffer[512];
   serializeJson(doc, jsonBuffer, sizeof(jsonBuffer));
 
-  // 发送
-  if (mqttClient.publish(telemetryTopic.c_str(), jsonBuffer)) {
+  // 尝试发送
+  if (mqttClient.connected() && mqttClient.publish(telemetryTopic.c_str(), jsonBuffer)) {
     Serial.printf("[Azure] ✅ Data sent: %s\n", jsonBuffer);
   } else {
-    Serial.println(F("[Azure] ❌ Failed to publish message."));
+    Serial.println(F("[Azure] ⚠️ Send failed, caching for retry..."));
+    cacheRecord(jsonBuffer);
+  }
+}
+
+void azure_sendHardwareFault(const char* hardwareName, const char* detail) {
+  time_t now;
+  time(&now);
+
+  JsonDocument doc;
+  doc["deviceId"]  = DEVICE_ID;
+  doc["event"]     = "hardware_fault";
+  doc["hardware"]  = hardwareName;
+  doc["detail"]    = detail;
+  doc["timestamp"] = (unsigned long)now;
+
+  char jsonBuffer[256];
+  serializeJson(doc, jsonBuffer, sizeof(jsonBuffer));
+
+  if (mqttClient.connected() && mqttClient.publish(telemetryTopic.c_str(), jsonBuffer)) {
+    Serial.printf("[Azure] ⚠️ Fault reported: %s\n", jsonBuffer);
+  } else {
+    Serial.println(F("[Azure] Fault report queued."));
+    cacheRecord(jsonBuffer);
+  }
+}
+
+void azure_sendHeartbeat(bool rfidOk, bool tofOk, bool motorOk) {
+  time_t now;
+  time(&now);
+
+  JsonDocument doc;
+  doc["deviceId"]  = DEVICE_ID;
+  doc["event"]     = "heartbeat";
+  doc["timestamp"] = (unsigned long)now;
+  doc["rfid_ok"]   = rfidOk;
+  doc["tof_ok"]    = tofOk;
+  doc["motor_ok"]  = motorOk;
+
+  char jsonBuffer[256];
+  serializeJson(doc, jsonBuffer, sizeof(jsonBuffer));
+
+  // 心跳包如果不通就不缓存了，丢了就丢了，等下个周期
+  if (mqttClient.connected() && mqttClient.publish(telemetryTopic.c_str(), jsonBuffer)) {
+    Serial.printf("[Azure] 💓 Heartbeat sent: %s\n", jsonBuffer);
   }
 }
