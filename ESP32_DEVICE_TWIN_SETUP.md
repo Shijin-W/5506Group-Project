@@ -25,7 +25,7 @@ feeder-esp32-01
 Device connection string:
 
 ```text
-HostName=multicatfeeder.azure-devices.net;DeviceId=feeder-esp32-01;SharedAccessKey=CxX1INt69XaLI1jM8P8z3aGaJkHxX7KemKY1bh2gAlk=
+HostName=multicatfeeder.azure-devices.net;DeviceId=feeder-esp32-01;SharedAccessKey=<DEVICE_SHARED_ACCESS_KEY>
 ```
 
 Current device identity status:

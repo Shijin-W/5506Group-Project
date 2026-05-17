@@ -6,14 +6,14 @@
 #define AZURE_CONFIG_H
 
 // ---------- WiFi ----------
-#define WIFI_SSID       "OnePlus 13"       // ← 改成你的 WiFi 名
-#define WIFI_PASSWORD   "66666666"       // ← 改成你的 WiFi 密码
+#define WIFI_SSID       "<WIFI_SSID>"       // ← 改成你的 WiFi 名
+#define WIFI_PASSWORD   "<WIFI_PASSWORD>"       // ← 改成你的 WiFi 密码
 
 // ---------- Azure IoT Hub ----------
 // Shijin 在 Azure Portal 创建设备后会给你以下 3 个值：
 #define IOT_HUB_HOST   "multicatfeeder.azure-devices.net"  // ← IoT Hub 主机名
 #define DEVICE_ID       "feeder-esp32-01"          // ← 设备 ID
-#define DEVICE_KEY      "CxX1INt69XaLI1jM8P8z3aGaJkHxX7KemKY1bh2gAlk="   // ← 设备主密钥 (Base64)
+#define DEVICE_KEY      "<DEVICE_SHARED_ACCESS_KEY>"   // ← 设备主密钥 (Base64)
 
 // ---------- SAS Token 有效期 ----------
 // Token 过期后会自动重新生成，默认 60 分钟
